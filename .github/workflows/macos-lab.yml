@@ -230,7 +230,8 @@ jobs:
           exec /usr/local/bin/brew "$@"
           BREW
           chmod +x "$tools/brew"
-          export PATH="$tools:$PATH"
+          echo "$LLD_PREFIX/bin" >> "$GITHUB_PATH"
+          export PATH="$tools:$LLD_PREFIX/bin:$PATH"
           prefix=$(brew --prefix llvm)
           test "$prefix" = "$LLVM_PREFIX"
           for binary in llvm-objcopy llvm-nm llvm-as; do
@@ -238,6 +239,14 @@ jobs:
           done
           "$prefix/bin/llvm-objcopy" "$RUNNER_TEMP/test-arm64e.o" "$RUNNER_TEMP/copy-arm64e.o"
           file "$RUNNER_TEMP/copy-arm64e.o"
+          # The payload uses the ELF driver, while EDK II uses lld-link.
+          ld.lld --version
+          printf '%s\n' '.text' '.globl _start' '_start:' '  ret' > "$deps/probe.S"
+          clang --target=aarch64-none-elf -c "$deps/probe.S" -o "$deps/probe.o"
+          ld.lld -Ttext=0x40080000 -e _start "$deps/probe.o" -o "$deps/probe.elf"
+          llvm-objcopy -O binary "$deps/probe.elf" "$deps/probe.bin"
+          test -s "$deps/probe.bin"
+          echo "ARM64 payload link test passed"
           fetch glslang.tar.gz acda3719606175cb4617ef6b510ddf5048d46b9106c7c4482c377b176cb43972 https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz
           glslangValidator --version
           fetch ipsw.tar.gz cbc5001c15b015cfa3c944d480aba0c13efcf80a9b331255f98a99df6e80bb3a https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64_extras.tar.gz
@@ -259,6 +268,17 @@ jobs:
           for tool in dtc fdtget fdtput mformat mcopy mmd unifdef; do
             command -v "$tool"
           done
+          (
+            cd "$deps"
+            printf '%s\n' '/dts-v1/;' '/ { };' | dtc -I dts -O dtb -o probe.dtb
+            fdtput -c probe.dtb /test
+            fdtget -l probe.dtb / | grep -Fx test
+            export MTOOLS_SKIP_CHECK=1
+            mformat -C -F -T 131072 -v PROBE -i probe.fat ::
+            mcopy -i probe.fat -s -Q -m probe.bin ::/
+            mcopy -i probe.fat ::/probe.bin roundtrip.bin
+            cmp probe.bin roundtrip.bin
+          )
           df -h "$GITHUB_WORKSPACE"
           # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
