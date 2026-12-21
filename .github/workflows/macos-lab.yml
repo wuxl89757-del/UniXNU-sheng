@@ -177,9 +177,21 @@ jobs:
           }
           bottle lld  d4a01c675382bd918542b3a035a8731dd338c94cf1d67769fa2aa5cc84ef4a15 lld/20
           LLD_PREFIX="$deps/lld@20/20.1.8"
-          # Relocate the single LLVM load path in Homebrew's lld bottle to the installed keg.
-          chmod u+w "$LLD_PREFIX/bin/lld"
-          install_name_tool -change '@@HOMEBREW_PREFIX@@/opt/llvm@20/lib/libLLVM.dylib' "$LLVM_PREFIX/lib/libLLVM.dylib" "$LLD_PREFIX/bin/lld"
+          # Relocate the executable and all six drivers. The drivers use @rpath for one another.
+          test -f "$LLVM_PREFIX/lib/libLLVM.dylib"
+          test -f /usr/local/opt/zstd/lib/libzstd.1.dylib
+          for binary in "$LLD_PREFIX/bin/lld" "$LLD_PREFIX"/lib/liblld*.dylib; do
+            chmod u+w "$binary"
+            flags=(-change '@@HOMEBREW_PREFIX@@/opt/llvm@20/lib/libLLVM.dylib' "$LLVM_PREFIX/lib/libLLVM.dylib")
+            if [[ "$binary" == *.dylib ]]; then
+              flags+=(-id "@rpath/$(basename "$binary")")
+            fi
+            if [[ "$binary" == */liblldELF.dylib ]]; then
+              flags+=(-change '@@HOMEBREW_PREFIX@@/opt/zstd/lib/libzstd.1.dylib' /usr/local/opt/zstd/lib/libzstd.1.dylib)
+            fi
+            install_name_tool "${flags[@]}" "$binary"
+            if otool -L "$binary" | grep -F '@@HOMEBREW'; then exit 1; fi
+          done
           "$LLVM_PREFIX/bin/clang" --version
           "$LLD_PREFIX/bin/lld-link" --version
           # Keep the selected Xcode compiler on PATH while exposing the versioned utilities.
