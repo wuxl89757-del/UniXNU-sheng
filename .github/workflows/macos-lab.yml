@@ -220,6 +220,24 @@ jobs:
           "$(xcrun --find bison)" -o "$deps/xcode-probe.c" "$deps/probe.y"
           test -s "$deps/bison-probe.c" && test -s "$deps/xcode-probe.c"
           echo "Bison parser generation passed for Homebrew and Xcode"
+          # Archive builders ask Homebrew for the unversioned prefix, then use absolute paths.
+          # Resolve that one query to the installed LLVM 20 keg without shadowing Apple's clang.
+          cat > "$tools/brew" <<'BREW'
+          #!/bin/bash
+          if [[ "$#" == 2 && "$1" == --prefix && "$2" == llvm ]]; then
+            exec /usr/local/bin/brew --prefix llvm@20
+          fi
+          exec /usr/local/bin/brew "$@"
+          BREW
+          chmod +x "$tools/brew"
+          export PATH="$tools:$PATH"
+          prefix=$(brew --prefix llvm)
+          test "$prefix" = "$LLVM_PREFIX"
+          for binary in llvm-objcopy llvm-nm llvm-as; do
+            "$prefix/bin/$binary" --version
+          done
+          "$prefix/bin/llvm-objcopy" "$RUNNER_TEMP/test-arm64e.o" "$RUNNER_TEMP/copy-arm64e.o"
+          file "$RUNNER_TEMP/copy-arm64e.o"
           fetch glslang.tar.gz acda3719606175cb4617ef6b510ddf5048d46b9106c7c4482c377b176cb43972 https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz
           glslangValidator --version
           fetch ipsw.tar.gz cbc5001c15b015cfa3c944d480aba0c13efcf80a9b331255f98a99df6e80bb3a https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64_extras.tar.gz
