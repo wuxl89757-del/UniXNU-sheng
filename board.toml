@@ -338,9 +338,12 @@ ramdisk_max_bytes = 199229440
 ["os_overrides"."macos-27.3-26C5035r"."payload"."adt"]
 # T6050, the chip of Mac17,11.
 "chip_id" = "6050"
-# Universal 6 GiB bootstrap window spanning the high bank (works on 8/12/16 GiB units).
-# DarwinBoot lists holes and firmware reservations so XNU skips them when creating VM pages.
-"owned_memory_size" = "0x180000000"
+# Plan A for the 16 GB sheng target: request the whole 14 GiB high-bank window
+# 0x880000000..0xC00000000. DarwinBoot picks the start with the most usable
+# memory and records holes/firmware reservations in the excluded-range table,
+# so XNU skips them when creating VM pages. This branch is 16 GB-specific;
+# 8/12 GB units need their own smaller window/profile.
+"owned_memory_size" = "0x380000000"
 "owned_memory_excluded_ranges" = 64
 # DarwinBoot records where the payload RAM disk and the entry's initrd buffer lie in the firmware's memory map
 # (sysctl kern.boot_payload_memory).
