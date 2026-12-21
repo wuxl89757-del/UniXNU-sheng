@@ -47,7 +47,7 @@ jobs:
 
   images:
     if: ${{ !inputs.export_build_inputs }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     env:
       UNIXNU_IPSW_JOBS: 16
@@ -139,8 +139,8 @@ jobs:
         id: build-cache
         uses: actions/cache/restore@v4
         with:
-          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-
+          key: sheng-macos27-nativemetal-intel26-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: sheng-macos27-nativemetal-intel26-v2-${{ inputs.page_size }}-${{ runner.os }}-
           path: |
             UniXNU/out/feeds
             NativeMetal/target
@@ -151,9 +151,40 @@ jobs:
 
       - name: Install build tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
+          # Use the runner's LLVM 20 and Rustup. Building those from source on Intel can exceed the job time limit.
+          LLVM_PREFIX=$(brew --prefix llvm@20)
+          LLD_PREFIX=$(brew --prefix lld@20)
+          for tool in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            test -x "$LLVM_PREFIX/bin/$tool" || { echo "Missing $tool in $LLVM_PREFIX"; exit 1; }
+          done
+          for tool in cmake ninja rustup pkgconf zstd; do
+            command -v "$tool" || exit 1
+          done
+          export HOMEBREW_NO_INSTALL_UPGRADE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          if [ ! -x "$LLD_PREFIX/bin/lld-link" ]; then
+            if [ -x "$LLVM_PREFIX/bin/lld-link" ]; then
+              LLD_PREFIX="$LLVM_PREFIX"
+            else
+              brew install --force-bottle lld@20
+            fi
+          fi
+          "$LLVM_PREFIX/bin/clang" --version
+          "$LLD_PREFIX/bin/lld-link" --version
+          # Keep the selected Xcode compiler on PATH while exposing the versioned utilities.
+          tools="$RUNNER_TEMP/llvm-utils"
+          mkdir -p "$tools"
+          for tool in llvm-lib llvm-rc llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-ar; do
+            if [ -x "$LLVM_PREFIX/bin/$tool" ]; then
+              ln -sf "$LLVM_PREFIX/bin/$tool" "$tools/$tool"
+            fi
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$tools/lld-link"
+          echo "$tools" >> "$GITHUB_PATH"
+          echo 'int test_build(void) {return 0;}' | xcrun --sdk macosx clang -target arm64e-apple-macos27.0 -x c -c - -o "$RUNNER_TEMP/test-arm64e.o"
+          file "$RUNNER_TEMP/test-arm64e.o"
+          brew install dtc mtools bison unifdef blacktop/tap/ipsw glslang
           BISON_PREFIX=$(brew --prefix bison)
           # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
@@ -197,7 +228,7 @@ jobs:
               + subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
               + os.environ['PAGE_SIZE'].encode()
           )
-          key = f"sheng-macos27-kernel-v2-{os.environ['PAGE_SIZE']}-" + hashlib.sha256(version).hexdigest()[:16]
+          key = f"sheng-macos27-kernel-intel26-v2-{os.environ['PAGE_SIZE']}-" + hashlib.sha256(version).hexdigest()[:16]
           with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
               output.write('key=' + key + '\n')
           PYTHON
@@ -292,7 +323,7 @@ jobs:
         if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
+          key: sheng-macos27-nativemetal-intel26-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
           path: |
             UniXNU/out/feeds
             NativeMetal/target
