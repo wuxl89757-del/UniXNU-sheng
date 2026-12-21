@@ -152,30 +152,40 @@ jobs:
       - name: Install build tools
         run: |
           # Use the runner's LLVM 20 and Rustup. Building those from source on Intel can exceed the job time limit.
-          LLVM_PREFIX=$(brew --prefix llvm@20)
-          LLD_PREFIX=$(brew --prefix lld@20)
+          set -eo pipefail
+          LLVM_PREFIX=/usr/local/opt/llvm@20
           for tool in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
             test -x "$LLVM_PREFIX/bin/$tool" || { echo "Missing $tool in $LLVM_PREFIX"; exit 1; }
           done
           for tool in cmake ninja rustup pkgconf zstd; do
-            command -v "$tool" || exit 1
+            command -v "$tool"
           done
-          export HOMEBREW_NO_INSTALL_UPGRADE=1
-          export HOMEBREW_NO_INSTALL_CLEANUP=1
-          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-          if [ ! -x "$LLD_PREFIX/bin/lld-link" ]; then
-            if [ -x "$LLVM_PREFIX/bin/lld-link" ]; then
-              LLD_PREFIX="$LLVM_PREFIX"
-            else
-              brew install --force-bottle lld@20
-            fi
-          fi
+          deps="$RUNNER_TEMP/intel-deps"
+          mkdir -p "$deps/bin"
+          fetch() {
+            local path="$1" digest="$2" url="$3"
+            shift 3
+            echo "Fetching $path"
+            curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 20 --max-time 180 "$@" "$url" -o "$deps/$path"
+            echo "$digest  $deps/$path" | shasum -a 256 -c -
+            tar -xf "$deps/$path" -C "$deps"
+          }
+          # Public Homebrew Intel Sonoma bottles. Pin the same digests as formulae.brew.sh.
+          # The public registry accepts this fixed anonymous header. No account credentials are used.
+          bottle() {
+            fetch "$1.tar.gz" "$2" "https://ghcr.io/v2/homebrew/core/$3/blobs/sha256:$2" -H 'Authorization: Bearer QQ=='
+          }
+          bottle lld  d4a01c675382bd918542b3a035a8731dd338c94cf1d67769fa2aa5cc84ef4a15 lld/20
+          LLD_PREFIX="$deps/lld@20/20.1.8"
+          # Relocate the single LLVM load path in Homebrew's lld bottle to the installed keg.
+          chmod u+w "$LLD_PREFIX/bin/lld"
+          install_name_tool -change '@@HOMEBREW_PREFIX@@/opt/llvm@20/lib/libLLVM.dylib' "$LLVM_PREFIX/lib/libLLVM.dylib" "$LLD_PREFIX/bin/lld"
           "$LLVM_PREFIX/bin/clang" --version
           "$LLD_PREFIX/bin/lld-link" --version
           # Keep the selected Xcode compiler on PATH while exposing the versioned utilities.
           tools="$RUNNER_TEMP/llvm-utils"
           mkdir -p "$tools"
-          for tool in llvm-lib llvm-rc llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-ar; do
+          for tool in llvm-lib llvm-rc llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-ar llvm-as; do
             if [ -x "$LLVM_PREFIX/bin/$tool" ]; then
               ln -sf "$LLVM_PREFIX/bin/$tool" "$tools/$tool"
             fi
@@ -184,8 +194,37 @@ jobs:
           echo "$tools" >> "$GITHUB_PATH"
           echo 'int test_build(void) {return 0;}' | xcrun --sdk macosx clang -target arm64e-apple-macos27.0 -x c -c - -o "$RUNNER_TEMP/test-arm64e.o"
           file "$RUNNER_TEMP/test-arm64e.o"
-          brew install dtc mtools bison unifdef blacktop/tap/ipsw glslang
-          BISON_PREFIX=$(brew --prefix bison)
+          bottle bison   cadf52c2fd93ef340f01a36a8468b8725f5218ee6c62773b3838b8c01c862c9b bison
+          bottle unifdef 20af4f3b948e04fda28c60eb66b3f8b641073d2b4f84ecc54c0df4172961484f unifdef
+          BISON_PREFIX="$deps/bison/3.8.2"
+          export BISON_PKGDATADIR="$BISON_PREFIX/share/bison"
+          echo "BISON_PKGDATADIR=$BISON_PKGDATADIR" >> "$GITHUB_ENV"
+          export PATH="$BISON_PREFIX/bin:$deps/unifdef/2.12/bin:$deps/bin:$PATH"
+          echo "$deps/bin" >> "$GITHUB_PATH"
+          echo "$deps/unifdef/2.12/bin" >> "$GITHUB_PATH"
+          bison --version
+          fetch glslang.tar.gz acda3719606175cb4617ef6b510ddf5048d46b9106c7c4482c377b176cb43972 https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz
+          glslangValidator --version
+          fetch ipsw.tar.gz cbc5001c15b015cfa3c944d480aba0c13efcf80a9b331255f98a99df6e80bb3a https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64_extras.tar.gz
+          install -m 755 "$deps/ipsw" "$deps/bin/ipsw"
+          ipsw version
+          fetch dtc.tar.xz 23526015a6f1550e0541a53fe7acea1b5a11e3697cdf3a3bdc076abc38f6045d https://mirrors.edge.kernel.org/pub/software/utils/dtc/dtc-1.8.1.tar.xz
+          (
+            cd "$deps/dtc-1.8.1"
+            make -j3 NO_YAML=1 NO_VALGRIND=1 LIBFDT_dep=libfdt/libfdt.a EXTRA_CFLAGS=-Wno-error dtc fdtget fdtput fdtoverlay
+            install -m 755 dtc fdtget fdtput fdtoverlay "$deps/bin/"
+          )
+          fetch mtools.tar.gz 7f078accae7551c6b3a316ccd8296357329f7bbbc09583dcd1a2bbaeb081a7a4 https://ftp.gnu.org/gnu/mtools/mtools-4.0.50.tar.gz
+          (
+            cd "$deps/mtools-4.0.50"
+            ./configure --prefix="$deps" --disable-floppyd --without-x
+            make -j3 mtools
+            make install-links
+          )
+          for tool in dtc fdtget fdtput mformat mcopy mmd unifdef; do
+            command -v "$tool"
+          done
+          df -h "$GITHUB_WORKSPACE"
           # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
             echo "$HOME/.cargo/bin"
