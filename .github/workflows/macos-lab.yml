@@ -156,10 +156,14 @@ jobs:
 
       - name: Install build tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
+          brew install dtc cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
+          # macos-15-intel carries Homebrew llvm@18; x86_64 Sequoia bottles are not available for llvm/lld.
+          LLVM_PREFIX=$(brew --prefix llvm@18)
+          LLD_PREFIX="$LLVM_PREFIX"
           BISON_PREFIX=$(brew --prefix bison)
+          for tool in clang llvm-lib llvm-rc llvm-nm llvm-objcopy lld-link; do
+            test -x "$LLVM_PREFIX/bin/$tool" || { echo "missing $tool in $LLVM_PREFIX" >&2; exit 1; }
+          done
           # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
             echo "$HOME/.cargo/bin"
