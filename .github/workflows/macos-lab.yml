@@ -29,6 +29,11 @@ on:
         description: Kernel cache to export
         type: string
         default: ""
+      runner:
+        description: "macOS runner label (macos-15/macos-14 are fallback arm64 pools)"
+        type: choice
+        options: ["macos-26", "macos-15", "macos-14"]
+        default: "macos-26"
 
 permissions:
   contents: read
@@ -47,7 +52,7 @@ jobs:
 
   images:
     if: ${{ !inputs.export_build_inputs }}
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 360
     env:
       UNIXNU_IPSW_JOBS: 16
