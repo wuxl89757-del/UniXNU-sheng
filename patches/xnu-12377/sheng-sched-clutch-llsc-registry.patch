@@ -1,0 +1,36 @@
+sheng: let the Edge scheduler stir-the-pot registry build with LL/SC atomics
+
+Xcode 26.3/arm64e does not define __ARM_ARCH_8_2__ for this XNU target, so
+OS_ATOMIC_USE_LLSC selects the LL/SC os_atomic_rmw_loop implementation. The
+stir-the-pot registry is currently an unsigned __int128, and the LL/SC path
+cannot handle 128-bit atomics, so sched_clutch.c deliberately errors out.
+sheng's BCM2837 machine config has MAX_CPUS 8; keep the 128-bit CAS registry
+for CAS builds but use a 64-bit registry (2 bits per CPU, up to 32 CPUs) for
+LL/SC builds. The guard remains for configurations above 32 CPUs.
+
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -4594,7 +4594,11 @@
+  * happens at quantum expiration, which should allow cheaper
+  * operations at other callsites to win the race.
+  */
++#if OS_ATOMIC_USE_LLSC
++typedef uint64_t sched_edge_stp_registry_t;
++#else
+ typedef unsigned __int128 sched_edge_stp_registry_t;
++#endif
+ _Atomic sched_edge_stp_registry_t sched_edge_stir_the_pot_global_registry = 0LL;
+ #define SESTP_BITS_PER_CORE (2)
+ #define SESTP_BIT_POS(cpu_id) ((sched_edge_stp_registry_t)(cpu_id * SESTP_BITS_PER_CORE))
+@@ -4613,8 +4617,8 @@
+ static_assert(SCHED_EDGE_STP_MAX <= mask(SESTP_BITS_PER_CORE),
+     "Per-core stir-the-pot request state must fit in per-core bits");
+ 
+-#if OS_ATOMIC_USE_LLSC
+-#error "Expecting CAS implementation of os_atomic_rmw_loop()"
++#if OS_ATOMIC_USE_LLSC && (MAX_CPUS > 32)
++#error "Expecting CAS implementation of os_atomic_rmw_loop() for more than 32 CPUs"
+ #endif /* OS_ATOMIC_USE_LLSC */
+ 
+ static cpumap_t sched_edge_p_core_map = 0ULL;
