@@ -209,12 +209,17 @@ jobs:
           bottle bison   cadf52c2fd93ef340f01a36a8468b8725f5218ee6c62773b3838b8c01c862c9b bison
           bottle unifdef 20af4f3b948e04fda28c60eb66b3f8b641073d2b4f84ecc54c0df4172961484f unifdef
           BISON_PREFIX="$deps/bison/3.8.2"
-          export BISON_PKGDATADIR="$BISON_PREFIX/share/bison"
-          echo "BISON_PKGDATADIR=$BISON_PKGDATADIR" >> "$GITHUB_ENV"
+          # XNU invokes Xcode's Bison directly. It must use the skeletons shipped with Xcode.
+          unset BISON_PKGDATADIR
           export PATH="$BISON_PREFIX/bin:$deps/unifdef/2.12/bin:$deps/bin:$PATH"
           echo "$deps/bin" >> "$GITHUB_PATH"
           echo "$deps/unifdef/2.12/bin" >> "$GITHUB_PATH"
           bison --version
+          printf '%s\n' '%token NUMBER' '%%' 'input: NUMBER ;' '%%' > "$deps/probe.y"
+          "$BISON_PREFIX/bin/bison" -o "$deps/bison-probe.c" "$deps/probe.y"
+          "$(xcrun --find bison)" -o "$deps/xcode-probe.c" "$deps/probe.y"
+          test -s "$deps/bison-probe.c" && test -s "$deps/xcode-probe.c"
+          echo "Bison parser generation passed for Homebrew and Xcode"
           fetch glslang.tar.gz acda3719606175cb4617ef6b510ddf5048d46b9106c7c4482c377b176cb43972 https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz
           glslangValidator --version
           fetch ipsw.tar.gz cbc5001c15b015cfa3c944d480aba0c13efcf80a9b331255f98a99df6e80bb3a https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64_extras.tar.gz
@@ -223,7 +228,7 @@ jobs:
           fetch dtc.tar.xz 23526015a6f1550e0541a53fe7acea1b5a11e3697cdf3a3bdc076abc38f6045d https://mirrors.edge.kernel.org/pub/software/utils/dtc/dtc-1.8.1.tar.xz
           (
             cd "$deps/dtc-1.8.1"
-            make -j3 NO_YAML=1 NO_VALGRIND=1 LIBFDT_dep=libfdt/libfdt.a EXTRA_CFLAGS=-Wno-error dtc fdtget fdtput fdtoverlay
+            BISON_PKGDATADIR="$BISON_PREFIX/share/bison" make -j3 NO_YAML=1 NO_VALGRIND=1 LIBFDT_dep=libfdt/libfdt.a EXTRA_CFLAGS=-Wno-error dtc fdtget fdtput fdtoverlay
             install -m 755 dtc fdtget fdtput fdtoverlay "$deps/bin/"
           )
           fetch mtools.tar.gz 7f078accae7551c6b3a316ccd8296357329f7bbbc09583dcd1a2bbaeb081a7a4 https://ftp.gnu.org/gnu/mtools/mtools-4.0.50.tar.gz
