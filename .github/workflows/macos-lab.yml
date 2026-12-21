@@ -197,7 +197,8 @@ jobs:
           # Keep the selected Xcode compiler on PATH while exposing the versioned utilities.
           tools="$RUNNER_TEMP/llvm-utils"
           mkdir -p "$tools"
-          for tool in llvm-lib llvm-rc llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-ar llvm-as; do
+          for path in "$LLVM_PREFIX"/bin/llvm-*; do
+            tool=$(basename "$path")
             if [ -x "$LLVM_PREFIX/bin/$tool" ]; then
               ln -sf "$LLVM_PREFIX/bin/$tool" "$tools/$tool"
             fi
@@ -244,7 +245,10 @@ jobs:
           printf '%s\n' '.text' '.globl _start' '_start:' '  ret' > "$deps/probe.S"
           clang --target=aarch64-none-elf -c "$deps/probe.S" -o "$deps/probe.o"
           ld.lld -Ttext=0x40080000 -e _start "$deps/probe.o" -o "$deps/probe.elf"
-          llvm-objcopy -O binary "$deps/probe.elf" "$deps/probe.bin"
+          llvm-size --format=berkeley "$deps/probe.o"
+          llvm-readelf -S "$deps/probe.elf" | grep -F '.text'
+          llvm-nm "$deps/probe.elf" | grep -F '_start'
+          llvm-objcopy -O binary -j .text "$deps/probe.elf" "$deps/probe.bin"
           test -s "$deps/probe.bin"
           echo "ARM64 payload link test passed"
           fetch glslang.tar.gz acda3719606175cb4617ef6b510ddf5048d46b9106c7c4482c377b176cb43972 https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz
