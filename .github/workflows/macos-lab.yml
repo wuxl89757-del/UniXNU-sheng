@@ -310,6 +310,12 @@ jobs:
       - name: Verify root policies and preserve the installation identity
         run: |
           set -euo pipefail
+          for dir in device UniXNU; do
+            git -C "$dir" submodule sync --recursive
+            git -C "$dir" submodule update --init --recursive --jobs 4
+          done
+          test "$(git -C UniXNU/kits/XnuPrelink rev-parse HEAD)" = c9082c97af3e5445dbce5e1739d24dfa225c0042
+          test -f UniXNU/kits/XnuPrelink/kc_image.py
           python3 - <<'PY'
           from pathlib import Path
           import subprocess,sys,hashlib,json,os
@@ -337,10 +343,6 @@ jobs:
               assert sha(target/name/'trusted-key.bin')=='7e89f7f165f2e161745ddab90ec7623f83248a383ad61e67669d6043490186d9'
           print('Public root anchor and all three signed root windows verified')
           PY
-          for dir in device UniXNU; do
-            git -C "$dir" submodule sync --recursive
-            git -C "$dir" submodule update --init --recursive --jobs 4
-          done
           python3 device/scripts/extract-files.py --device "$PWD/device"
           python3 device/drivers/Ath12kWifi/tools/fetch-sources.py
           df -h "$PWD"
