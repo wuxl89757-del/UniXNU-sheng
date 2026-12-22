@@ -1,0 +1,206 @@
+--- a/drivers/QcomDwc3/QcomUcsi.h
++++ b/drivers/QcomDwc3/QcomUcsi.h
+@@ -97,6 +97,7 @@
+     uint64_t ntfy_mask;
+     uint8_t power_op_mode, power_dir;
+     int cmd_had_error, ready, cancel_next_state;
++    uint32_t missed_reads;
+ };
+ static inline void ucsi_put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);}
+ static inline uint32_t ucsi_get32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
+@@ -206,7 +207,8 @@
+     /* Check BUSY: during init/ready commands (non-PPM_RESET), issue CANCEL per UCSI 6.5.2. */
+     if (cci & kUcsiCciBusy) {
+         if (u->state == kUcsiPostEnableRead || u->state == kUcsiIndRead) {
+-            u->state = kUcsiReady; u->polling = 0; return 0;
++            // BUSY is not a detach. Keep this indication until a usable CCI arrives.
++            u->polling = 1; return 0;
+         }
+         if (u->state != kUcsiResetting && u->state != kUcsiFirstRead && u->state != kUcsiReady &&
+             u->state != kUcsiCancelling && u->state != kUcsiAckCancel) {
+@@ -417,20 +419,35 @@
+     if (length < 12 || ucsi_get32(data) != QCOM_UCSI_OWNER || u->state == kUcsiIdleOff || u->state == kUcsiFailed) return 0;
+     const uint32_t opcode = ucsi_get32(data + 8);
+     if (opcode == kUcsiOpNotify) {
+-        if (u->state == kUcsiReady) u->state = kUcsiIndRead;
++        if (u->state == kUcsiReady) {u->state = kUcsiIndRead; u->polls = 0;}
+         return ucsi_read_request(out);
+     }
+     if (opcode == kUcsiOpWrite) return ucsi_read_request(out);
+     if (opcode != kUcsiOpRead || length < 16 + 48) return 0;
+     const uint32_t bytes = length - 16;
+     if (bytes != 48 && bytes != QCOM_UCSI_V2_BUFFER) return 0;
+-    u->buffer_bytes = bytes;
++    u->buffer_bytes = bytes; u->missed_reads = 0; u->polling = 0;
+     return ucsi_advance(u, out, data + 12);
+ }
+-/* Every kUcsiPollMs while polling is set. Returns the bytes to send. */
++// One timer on the charger work loop. Never replay a write to recover a lost reply.
++static inline uint32_t ucsi_next_ms(const struct QcomUcsi *u) {
++    if (u->state == kUcsiFailed || u->state == kUcsiIdleOff) return 0;
++    if (u->state == kUcsiReady) return 10000;
++    return u->polling ? (uint32_t)kUcsiPollMs : 500u;
++}
+ static inline uint32_t ucsi_tick(struct QcomUcsi *u, uint8_t *out) {
+-    if (!u->polling) return 0;
+-    if (++u->polls > kUcsiPollsPerCommand) {u->state = kUcsiFailed; u->polling = 0; return 0;}
++    if (!ucsi_next_ms(u)) return 0;
++    if (u->state == kUcsiReady) {
++        // One physical connector on sheng. Reconcile a dropped edge or resume.
++        u->active_conn = 1;
++        return ucsi_command(u, kUcsiAskStatus, out, kUcsiStatus);
++    }
++    if ((!u->polling && ++u->missed_reads > 6u) || ++u->polls > kUcsiPollsPerCommand) {
++        u->errors++;
++        u->polling = 0;
++        u->state = kUcsiFailed;
++        return 0;
++    }
+     u->polling = 0;
+     return ucsi_read_request(out);
+ }
+--- a/drivers/QcomDwc3/QcomDwc3.cpp
++++ b/drivers/QcomDwc3/QcomDwc3.cpp
+@@ -657,8 +657,10 @@
+ void wantRole(int role) {
+     if (!gRoleLock) return;
+     IOLockLock(gRoleLock);
+-    gRoleWanted = role;
+-    IOLockWakeup(gRoleLock, &gRoleWanted, false);
++    if (role != gRoleWanted) {
++        gRoleWanted = role;
++        IOLockWakeup(gRoleLock, &gRoleWanted, false);
++    }
+     IOLockUnlock(gRoleLock);
+ }
+ // What is known now, by ucsi_partner_change: the port manager when it answered, which tells a USB host from a charger and a peripheral; the
+@@ -806,7 +808,13 @@
+                 uint64_t deadline;
+                 clock_interval_to_deadline(1, kSecondScale, &deadline);
+                 IOLockSleepDeadline(gRoleLock, &gRoleWanted, deadline, THREAD_UNINT);
+-                hostStats();
++                // Only this worker mutates the controller. Do not hold the
++                // request lock across IORegistry walks or driver callbacks.
++                if (gRoleWanted == kRoleHost) {
++                    IOLockUnlock(gRoleLock);
++                    hostStats();
++                    IOLockLock(gRoleLock);
++                }
+             }
+         }
+         const int role = gRoleWanted;
+@@ -814,9 +822,26 @@
+         if (role == kRoleHost) gDeviceStackAllowed = false;
+         leaveRole(gRoleApplied);
+         gRoleApplied = kRoleNone;
+-        enterRole(role);
+-        gRoleApplied = role;
+-        native_usb_stats[44] = (uint32_t)role | (uint32_t)gRoleWanted << 8 | (uint32_t)gCoreRole << 16;
++        // Never publish a failed xHCI start as an applied host. Retry only
++        // the requested role, without issuing SET_UOR or changing VBUS.
++        IOLockLock(gRoleLock);
++        unsigned attempt = 0;
++        while (role == gRoleWanted && role != kRoleNone) {
++            IOLockUnlock(gRoleLock);
++            enterRole(role);
++            IOLockLock(gRoleLock);
++            ++attempt;
++            if (role != kRoleHost || gHostNub) {gRoleApplied = role; break;}
++            if (role != gRoleWanted || attempt >= 3) break;
++            uint64_t retryDeadline;
++            clock_interval_to_deadline(attempt, kSecondScale, &retryDeadline);
++            IOLockSleepDeadline(gRoleLock, &gRoleWanted, retryDeadline, THREAD_UNINT);
++        }
++        native_usb_stats[44] = (uint32_t)gRoleApplied | (uint32_t)gRoleWanted << 8 |
++                               (uint32_t)gCoreRole << 16 | (uint32_t)attempt << 24;
++        while (gRoleApplied == kRoleNone && role == kRoleHost && gRoleWanted == kRoleHost && attempt >= 3)
++            IOLockSleep(gRoleLock, &gRoleWanted, THREAD_UNINT);
++        IOLockUnlock(gRoleLock);
+         native_usb_stats[45] = native_usb_stats[45] + 1;
+         native_usb_stats[35] = ((native_usb_stats[35] & 0xffffu) + 1) | (uint32_t)(role == kRoleDevice) << 16;
+     }
+@@ -891,6 +916,7 @@
+     ucsiStats();
+     return n;
+ }
++extern "C" uint32_t qcom_ucsi_next_ms(void) {return ucsi_next_ms(&gUcsi);}
+ extern "C" bool qcom_ucsi_polling(void) {return gUcsi.polling != 0;}
+ extern "C" uint32_t qcom_ucsi_request_data_host(uint8_t *out) {
+     const uint32_t bytes = ucsi_request_data_host(&gUcsi, out);
+--- a/package/ShengBattery.cpp
++++ b/package/ShengBattery.cpp
+@@ -47,7 +47,7 @@
+ extern "C" uint32_t qcom_ucsi_start(uint8_t *) __attribute__((weak_import));
+ extern "C" uint32_t qcom_ucsi_receive(const uint8_t *, uint32_t, uint8_t *) __attribute__((weak_import));
+ extern "C" uint32_t qcom_ucsi_tick(uint8_t *) __attribute__((weak_import));
+-extern "C" bool qcom_ucsi_polling(void) __attribute__((weak_import));
++extern "C" uint32_t qcom_ucsi_next_ms(void) __attribute__((weak_import));
+ extern "C" uint32_t qcom_ucsi_request_data_host(uint8_t *) __attribute__((weak_import));
+ extern "C" int qcom_ucsi_data_host(void) __attribute__((weak_import));
+ extern "C" bool qcom_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
+@@ -169,7 +169,10 @@
+ 
+     void ucsiSend(uint32_t n) {
+         if (n) sheng_adsp_send(channel, ucsiOut, n);
+-        if (qcom_ucsi_polling && qcom_ucsi_polling()) ucsiTimer->setTimeoutMS(20);
++        if (!wasUp || ucsiPending || !qcom_ucsi_next_ms) return;
++        const uint32_t delayMs = qcom_ucsi_next_ms();
++        if (delayMs) ucsiTimer->setTimeoutMS(delayMs);
++        else ucsiTimer->cancelTimeout();
+     }
+     static void ucsiTick(OSObject *owner, IOTimerEventSource *) {
+         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
+@@ -584,6 +587,8 @@
+                 self->refresh->setTimeoutMS(kRefreshMs);
+             }
+             if (!up && before) {
++                self->ucsiPending = false;
++                self->ucsiTimer->cancelTimeout();
+                 self->request->cancelTimeout(); self->authTimer->cancelTimeout();
+                 if (self->acDebounceTimer) self->acDebounceTimer->cancelTimeout();
+                 self->acDebounceArmed = false;
+@@ -598,6 +603,8 @@
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+         if (__atomic_exchange_n(&self->wakePending, 0u, __ATOMIC_ACQ_REL)) {
+             if (self->wasUp) {
++                if (!self->ucsiPending && qcom_ucsi_next_ms && qcom_ucsi_next_ms() == 10000u)
++                    self->ucsiTimer->setTimeoutMS(750);
+                 if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
+                     self->auth.due_ms = chargeNowMs();
+                 self->syncChargeLimit();
+@@ -628,6 +635,7 @@
+             IOSimpleLockUnlock(self->ringLock);
+             if (!length) break;
+             if (qcom_ucsi_receive && length >= 4 && (data[0] | data[1] << 8 | data[2] << 16 | (uint32_t)data[3] << 24) == 32779u) {
++                if (!self->wasUp || self->ucsiPending) continue;
+                 self->ucsiSend(qcom_ucsi_receive(data, length, self->ucsiOut));
+                 self->observeCable();
+                 self->pump();
+--- a/package/BootDiagExport.c
++++ b/package/BootDiagExport.c
+@@ -340,6 +340,25 @@
+ #endif
+ 
+ // Read-only live battery, charger and MiPPS auth counters (ShengBattery.cpp); reading never touches hardware or blocks.
++// Read-only snapshot. No serial numbers, device IDs, or data from HID reports.
++extern volatile uint32_t native_usb_stats[54] __attribute__((weak_import));
++static int unixnu_usb28 SYSCTL_HANDLER_ARGS {
++#pragma unused(oidp, arg1, arg2)
++  if (!&native_usb_stats) return ENOTSUP;
++  const volatile uint32_t *s = native_usb_stats;
++  char text[512];
++  const uint32_t r = s[44], host = s[46], c = s[41];
++  const int n = snprintf(text, sizeof text,
++    "usb28 stage=%d ucsi=%u ver=%x connected=%u usb=%u partner=%u source=%u changes=%u errors=%u "
++    "role=%u wanted=%u core=%u attempts=%u xload=%x start=%u power=%u cmd=%x sts=%x port1=%x port2=%x devices=%u",
++    (int)s[0], s[40]&65535u, s[40]>>16, (c>>19)&1u, (c>>21)&1u, c>>29, (c>>20)&1u, s[43]&65535u, s[43]>>16,
++    r&255u, (r>>8)&255u, (r>>16)&255u, r>>24, host>>16, host&255u, (host>>8)&255u, s[47],s[48],s[49],s[50],s[52]);
++  if (n < 0 || (size_t)n >= sizeof text) return ENOMEM;
++  return SYSCTL_OUT(req, text, (size_t)n+1);
++}
++static const char d_usb28[] BDE_DC = "Read-only sheng USB role and xHCI snapshot";
++SYSCTL_PROC(_kern, OID_AUTO, unixnu_usb28, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_usb28, "A", d_usb28);
++
+ // Read with `sysctl -n kern.unixnu_charger_diag`.
+ extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
+ extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
