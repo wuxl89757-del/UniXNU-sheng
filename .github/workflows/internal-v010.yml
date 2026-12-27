@@ -35,6 +35,7 @@ jobs:
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_UPGRADE: "1"
       PYTHONUNBUFFERED: "1"
       PYTHONDONTWRITEBYTECODE: "1"
       RUSTUP_TOOLCHAIN: "1.98.0"
@@ -119,6 +120,9 @@ jobs:
           print(f'Selected {selected}')
           PY
 
+      - name: Require the preinstalled Intel LLVM 20 before cleanup
+        run: bash device/internal/v010/install-intel-tools.sh --check-llvm
+
       - name: Reclaim only verified disposable runner paths
         if: ${{ github.event_name == 'push' || inputs.clean_unused_tools }}
         run: |
@@ -155,33 +159,8 @@ jobs:
       - name: Install build tools without replacing Xcode clang on PATH
         run: |
           set -euo pipefail
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup \
-            blacktop/tap/ipsw unifdef zstd openssl@3 glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
-          TOOLCHAIN_DIR="$BUILD_ROOT/uefi-toolchain"
-          mkdir -p "$TOOLCHAIN_DIR"
-          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
-          done
-          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
-          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
-          # Neither Homebrew LLVM nor this UEFI prefix is added to PATH.
-          printf '%s\n' "$HOME/.cargo/bin" "$BISON_PREFIX/bin" >> "$GITHUB_PATH"
-          rustup toolchain install 1.98.0 --profile minimal --component rust-src
-          rustup default 1.98.0
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          xcrun --find clang
-          python3 --version
-          for name in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea \
-              compression_tool mformat mcopy ipsw unifdef zstd rustup; do
-            command -v "$name" >/dev/null || { echo "::error::Missing tool: $name"; exit 1; }
-          done
-          for name in clang lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            test -x "$TOOLCHAIN_DIR/$name" || { echo "::error::Missing UEFI tool: $name"; exit 1; }
-          done
+          mkdir -p "$BUILD_ROOT/logs"
+          bash device/internal/v010/install-intel-tools.sh 2>&1 | tee "$BUILD_ROOT/logs/intel-tools.txt"
 
       - name: Record runner resources and enforce a disk planning floor
         run: |
