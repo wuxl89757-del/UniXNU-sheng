@@ -41,8 +41,8 @@ def run(argv, env, *, elevated=False, private=False, capture=False, label=None):
     result = subprocess.run(argv, env=env, input=private if isinstance(private, bytes) else None,
                             capture_output=bool(private) or capture)
     if result.returncode:
-        # Private invocations expose only a filtered stderr summary, never their input or full streams.
-        detail = '; ' + private_diagnostic(result.stderr, private) if private else ''
+        # Captured failures expose only a filtered, bounded stderr summary, never stdin or stdout.
+        detail = '; ' + private_diagnostic(result.stderr, private) if private or capture else ''
         raise ValueError(f'{label or Path(argv[-1]).name}: command failed (exit {result.returncode}){detail}')
     return result.stdout
 
@@ -90,7 +90,9 @@ def rename_os(raw, expected_uuid, env):
     require(len(physical) == 1, 'own OS image attachment has ambiguous physical devices')
     owned = physical.pop()
     try:
-        listing = plistlib.loads(run(['diskutil', 'apfs', 'list', '-plist', owned], env, capture=True))
+        # The attached physical store can differ from its synthesized APFS container reference.
+        listing = plistlib.loads(run(['diskutil', 'apfs', 'list', '-plist'], env, capture=True,
+                                     label='inspect APFS containers for own OS image'))
         containers = [entry for entry in listing.get('Containers', []) if any(
             store.get('DeviceIdentifier') == owned.removeprefix('/dev/') for store in entry.get('PhysicalStores', []))]
         require(len(containers) == 1, 'own OS physical store does not identify exactly one APFS container')
@@ -98,13 +100,15 @@ def rename_os(raw, expected_uuid, env):
         for volume in containers[0].get('Volumes', []):
             identifier = volume.get('DeviceIdentifier', '')
             require(re.fullmatch(r'disk\d+s\d+', identifier), 'unexpected own APFS volume identifier')
-            info = plistlib.loads(run(['diskutil', 'info', '-plist', identifier], env, capture=True))
+            info = plistlib.loads(run(['diskutil', 'info', '-plist', identifier], env, capture=True,
+                                      label='inspect volume in own OS image'))
             if str(info.get('VolumeUUID', '')).upper() == expected_uuid.upper():
                 matches.append(identifier)
         require(len(matches) == 1, 'own OS copy does not contain the expected original volume UUID')
         run(['diskutil', 'renameVolume', matches[0], 'Macintosh HD'], env, elevated=True,
             label='rename only the expected volume in own OS image')
-        info = plistlib.loads(run(['diskutil', 'info', '-plist', matches[0]], env, capture=True))
+        info = plistlib.loads(run(['diskutil', 'info', '-plist', matches[0]], env, capture=True,
+                                  label='verify renamed OS volume and original UUID'))
         require(info.get('VolumeName') == 'Macintosh HD' and str(info.get('VolumeUUID', '')).upper() == expected_uuid.upper(),
                 'OS rename failed or changed the original volume UUID')
     finally:

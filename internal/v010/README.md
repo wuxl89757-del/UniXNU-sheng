@@ -36,8 +36,12 @@ a fresh 3 GiB seed, expands it to exactly 749467791360 bytes while preserving it
 new Data UUID, and verifies the actual final `runtime/inputs.json` seed. It does
 not enable automatic login. Root policies use the existing upstream C verifier
 and one installation owner key; final root verification reads the complete image.
-Private command failures retain the stage, exit status and a filtered diagnostic
+Captured command failures retain the stage, exit status and a filtered diagnostic
 tail. Passwords, ShadowHash material and private-key diagnostics are withheld.
+OS renaming queries the global read-only APFS list, then selects exactly one
+container whose physical store matches this image's own attachment. Only its
+unique original volume UUID may be renamed; host volumes with the same name or
+UUID and ambiguous container/volume matches are rejected or ignored as appropriate.
 
 The 16GB selection is checked against the actual firmware FD's
 `fd.parents[1]/.unixnu-defines.json`, which must contain `SHENG_RAM_GB="16"`.
@@ -70,7 +74,7 @@ Local validation on Windows:
 
 ```text
 python -m unittest discover -s work/ci-v010 -p "test_*.py" -v
-38 tests, no failures, 3 POSIX symlink tests skipped on Windows.
+50 tests, no failures, 3 POSIX symlink tests skipped on Windows.
 bash -n work/ci-v010/ci-build.sh
 Python AST syntax checks for the bundled Python files.
 ```
