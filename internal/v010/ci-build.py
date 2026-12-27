@@ -291,7 +291,7 @@ def build():
     layout = storage_layout(root_image.stat().st_size)
     output.mkdir(parents=True)
     deliveries = {'boot-16gb.img': boot16, 'payload.img': files['payload.img'], 'kernel.macho': files['kernel.macho'],
-                  'kernel.macho.json': ctx.work / 'kernel/kernel.macho.json', 'userdata-root.img': root_image,
+                  'kernel.macho.json': ctx.work / 'kernel/kernel.json', 'userdata-root.img': root_image,
                   'userdata-root.json': root_report, 'data.dbr': actual_seed, 'inputs.json': runtime_path,
                   'package.manifest.json': manifest_path, 'root-readback.json': root_verification,
                   'seed-verification.json': seed_verification, 'verification-profile.toml': profile}
