@@ -1,0 +1,58 @@
+diff --git a/scripts/seed-data-grow.py b/scripts/seed-data-grow.py
+index 511647f..730e7e6 100755
+--- a/scripts/seed-data-grow.py
++++ b/scripts/seed-data-grow.py
+@@ -1,10 +1,11 @@
+ #!/usr/bin/env python3
+ """Make a Data seed whose APFS container fills the tablet's storage: grow the container of an existing packed seed (DBRDISK1) to a chosen size.
+ 
+-  seed-data-grow.py (--gib N | --auto [--userdata-bytes BYTES]) [--reserve-mib 1024] BASE.dbr OUTPUT.dbr
++  seed-data-grow.py (--gib N | --bytes BYTES | --auto [--userdata-bytes BYTES]) [--reserve-mib 1024] BASE.dbr OUTPUT.dbr
+ 
+ The same device ships with different storage sizes, so the size is chosen per build:
+   --gib N        a container of exactly N GiB;
++  --bytes BYTES  an exact logical capacity in bytes, aligned to 4096 bytes (3..1024 GiB);
+   --auto         sized from the tablet's userdata partition: asks a tablet in fastboot (`fastboot getvar partition-size:userdata`, read only) or takes
+                  --userdata-bytes, and leaves out the root image (build/userdata-root/userdata-root.json), a 4 MiB guard, the log reserve
+                  (--reserve-mib, the log-reserve value of the image, default 1024; 0 = none) and the store's own header and bitmap, then
+@@ -132,10 +133,25 @@ def wait_for_container(store, expected_uuid, timeout=30, reference=None):
+         time.sleep(min(0.5, remaining))
+ 
+ 
++def target_size(args):
++    if args.size_bytes is not None:
++        target = args.size_bytes
++        if not 3 * GIB <= target <= MAX_GIB * GIB:
++            sys.exit(f'{target} bytes is outside 3..{MAX_GIB} GiB')
++        if target % 4096:
++            sys.exit('--bytes must be aligned to 4096 bytes')
++        return target, target / GIB
++    gib = auto_gib(args.userdata_bytes or userdata_bytes_from_fastboot(), args.reserve_mib) if args.auto else args.gib
++    if not 3 <= gib <= MAX_GIB:
++        sys.exit(f'{gib} GiB is outside 3..{MAX_GIB}')
++    return gib * GIB, gib
++
++
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+     size = parser.add_mutually_exclusive_group(required=True)
+     size.add_argument('--gib', type=int)
++    size.add_argument('--bytes', dest='size_bytes', type=int, help='4096-byte-aligned logical capacity (3..1024 GiB)')
+     size.add_argument('--auto', action='store_true')
+     parser.add_argument('--userdata-bytes', type=lambda v: int(v, 0))
+     parser.add_argument('--reserve-mib', type=int, default=1024)
+@@ -144,13 +160,7 @@ def main():
+     args = parser.parse_args()
+     if args.output.exists():
+         sys.exit('Refuse to overwrite ' + str(args.output))
+-    if args.auto:
+-        gib = auto_gib(args.userdata_bytes or userdata_bytes_from_fastboot(), args.reserve_mib)
+-    else:
+-        gib = args.gib
+-    if not 3 <= gib <= MAX_GIB:
+-        sys.exit(f'{gib} GiB is outside 3..{MAX_GIB}')
+-    target = gib * GIB
++    target, gib = target_size(args)
+     blob = args.base.read_bytes()
+     logical, extents = packed_ramdisk.regions(blob)
+     if target <= logical:

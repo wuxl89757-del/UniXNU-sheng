@@ -1,0 +1,296 @@
+name: Internal V0.1.0 images
+
+on:
+  push:
+    branches:
+      - codex/internal-v0.1.0
+    paths:
+      - .github/workflows/internal-v010.yml
+      - internal/v010/**
+  workflow_dispatch:
+    inputs:
+      clean_unused_tools:
+        description: Remove other Xcodes and simulator caches on this ephemeral runner
+        type: boolean
+        default: true
+      minimum_free_gib:
+        description: Free workspace GiB required after tool installation (planning floor)
+        type: string
+        default: "80"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: internal-v010-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      RUSTUP_TOOLCHAIN: "1.98.0"
+      BUILD_ROOT: ${{ github.workspace }}
+      UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+      DEVICE_ROOT: ${{ github.workspace }}/device
+      UEFI_ROOT: ${{ github.workspace }}/uefi-sheng
+      NATIVE_METAL_DIR: ${{ github.workspace }}/UniXNU/drivers/NativeMetal
+      UNIXNU_NATIVEMETAL_DIR: ${{ github.workspace }}/UniXNU/drivers/NativeMetal
+      UNIXNU_LAB_USER: User
+      OUTPUT_DIR: ${{ github.workspace }}/release/UniXNU-V0.1.0
+      MIN_FREE_GIB: ${{ inputs.minimum_free_gib || '80' }}
+
+    steps:
+      - name: Require the new image account secret
+        env:
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "${UNIXNU_LAB_PASSWORD:-}" || {
+            echo "::error::Set repository secret UNIXNU_LAB_PASSWORD before running this workflow."
+            exit 1
+          }
+
+      - name: Check out this workflow's device revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: device
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check out the pinned core and its pinned submodules
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 24d4779e28a6536f18d42bdcb1ea5ce8f5a09009
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check out pinned UEFI
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+          persist-credentials: false
+
+      - name: Initialize the board's selected UEFI submodules and verify pins
+        run: |
+          set -euo pipefail
+          git -C "$UEFI_ROOT" submodule update --init --depth 1 -- \
+            Common/Mu Common/Mu_OEM_Sample Silicium-ACPI \
+            Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl
+          test "$(git -C "$UNIXNU_ROOT" rev-parse HEAD)" = 24d4779e28a6536f18d42bdcb1ea5ce8f5a09009
+          test "$(git -C "$UEFI_ROOT" rev-parse HEAD)" = f8cd5789f33614fabee0901fbb512b050efbaa58
+          test "$(git -C "$NATIVE_METAL_DIR" rev-parse HEAD)" = 7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Select Xcode (prefer 26.6)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          preferred = Path('/Applications/Xcode_26.6.app/Contents/Developer')
+          candidates = [p / 'Contents/Developer' for p in Path('/Applications').glob('Xcode_26.*.app')]
+          candidates.sort(key=lambda p: tuple(map(int, re.findall(r'\d+', p.parts[2]))), reverse=True)
+          choices = [preferred, *candidates, Path('/Applications/Xcode.app/Contents/Developer')]
+          selected = next((p.resolve() for p in choices if p.is_dir()), None)
+          if selected is None:
+              raise SystemExit('No usable Xcode installation found')
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write(f'DEVELOPER_DIR={selected}\n')
+          print(f'Selected {selected}')
+          PY
+
+      - name: Reclaim only verified disposable runner paths
+        if: ${{ github.event_name == 'push' || inputs.clean_unused_tools }}
+        run: |
+          set -euo pipefail
+          xcrun simctl shutdown all || true
+          sudo -n "$(command -v python3)" - "$DEVELOPER_DIR" "$HOME" <<'PY'
+          import os, re, shutil, sys
+          from pathlib import Path
+          selected = Path(sys.argv[1]).resolve(strict=True).parents[1]
+          applications = Path('/Applications')
+          if selected.parent != applications or not selected.name.startswith('Xcode'):
+              raise SystemExit('Selected Xcode is outside the expected /Applications directory')
+          targets = []
+          for path in applications.glob('Xcode_*.app'):
+              if path.is_symlink() or not re.fullmatch(r'Xcode_[0-9][A-Za-z0-9._-]*\.app', path.name):
+                  continue
+              real = path.resolve(strict=True)
+              if real.parent == applications and real != selected:
+                  targets.append(real)
+          # Runtime mount volumes and the selected Xcode's SDKs are deliberately excluded.
+          whitelist = [Path('/Library/Developer/CoreSimulator/Caches'),
+                       Path('/Library/Developer/CoreSimulator/Devices'),
+                       Path(sys.argv[2]) / 'Library/Developer/CoreSimulator/Devices']
+          for path in whitelist:
+              if path.exists() and not path.is_symlink() and path.resolve(strict=True) == path:
+                  targets.append(path)
+          for path in targets:
+              if os.path.ismount(path) or path == selected or selected.is_relative_to(path):
+                  raise SystemExit(f'Refusing to remove protected or mounted path: {path}')
+              print(f'Removing disposable runner path: {path}', flush=True)
+              shutil.rmtree(path)
+          PY
+
+      - name: Install build tools without replacing Xcode clang on PATH
+        run: |
+          set -euo pipefail
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup \
+            blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          TOOLCHAIN_DIR="$BUILD_ROOT/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          # Neither Homebrew LLVM nor this UEFI prefix is added to PATH.
+          printf '%s\n' "$HOME/.cargo/bin" "$BISON_PREFIX/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup default 1.98.0
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --find clang
+          python3 --version
+          for name in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea \
+              compression_tool mformat mcopy ipsw unifdef zstd rustup; do
+            command -v "$name" >/dev/null || { echo "::error::Missing tool: $name"; exit 1; }
+          done
+          for name in clang lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            test -x "$TOOLCHAIN_DIR/$name" || { echo "::error::Missing UEFI tool: $name"; exit 1; }
+          done
+
+      - name: Record runner resources and enforce a disk planning floor
+        run: |
+          set -euo pipefail
+          mkdir -p "$BUILD_ROOT/logs"
+          { sw_vers; uname -m; sysctl hw.memsize hw.ncpu; df -Pk "$BUILD_ROOT" "$RUNNER_TEMP"; } \
+            | tee "$BUILD_ROOT/logs/runner-resources.txt"
+          python3 - <<'PY'
+          import os, shutil
+          floor = int(os.environ['MIN_FREE_GIB'])
+          if not 32 <= floor <= 512:
+              raise SystemExit('minimum_free_gib must be an integer in 32..512')
+          free = shutil.disk_usage(os.environ['BUILD_ROOT']).free
+          print(f'Workspace free: {free / 1024**3:.2f} GiB; planning floor: {floor} GiB')
+          if free < floor * 1024**3:
+              raise SystemExit('Insufficient runner disk after cleanup/tools. No build started; no paid runner selected.')
+          PY
+
+      - name: Build and verify V0.1.0 images
+        env:
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash device/internal/v010/ci-build.sh
+
+      - name: Check the successful artifact staging boundary
+        if: ${{ success() }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['OUTPUT_DIR'])
+          if root.is_symlink() or not root.is_dir():
+              raise SystemExit('Verified release directory is missing or is a symbolic link')
+          marker = root / 'BUILD-VERIFIED.json'
+          if marker.is_symlink():
+              raise SystemExit('Build verification marker must not be a symbolic link')
+          verified = json.loads(marker.read_text(encoding='utf-8'))
+          if verified.get('internal_build_version') != 'V0.1.0' or verified.get('all_checks_passed') is not True:
+              raise SystemExit('Final build verification marker is missing or unsuccessful')
+          count = 0
+          for path in root.rglob('*'):
+              if path.is_symlink() or 'keys' in path.relative_to(root).parts or path.suffix.lower() in ('.pem', '.key', '.p12', '.pfx', '.raw', '.sparseimage'):
+                  raise SystemExit('Release staging contains a private-key, temporary-disk, or symbolic-link path')
+              if path.is_file():
+                  if path.stat().st_size >= 749467791360:
+                      raise SystemExit('Expanded Data image must not be uploaded; publish packed data.dbr only')
+                  count += 1
+          if not count:
+              raise SystemExit('Verified release directory is empty')
+          PY
+
+      - name: Upload verified images
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: UniXNU-V0.1.0-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.OUTPUT_DIR }}/
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+          include-hidden-files: false
+
+      - name: Collect redacted failure logs only
+        id: failure_logs
+        if: ${{ failure() }}
+        env:
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          workspace = Path(os.environ['BUILD_ROOT']).resolve()
+          destination = workspace / 'ci-failure-logs'
+          destination.mkdir(exist_ok=False)
+          roots = [workspace / 'logs', Path(os.environ['UNIXNU_ROOT']) / 'out/sheng/macos-27.3-26C5035r/sheng_macos/logs']
+          secrets = [os.environ.get(key, '') for key in ('UNIXNU_LAB_PASSWORD', 'GITHUB_TOKEN')]
+          replacements = {value for secret in secrets if secret for value in (secret, json.dumps(secret)[1:-1])}
+          copied = 0
+          for root in roots:
+              if not root.is_dir() or root.is_symlink() or not root.resolve().is_relative_to(workspace):
+                  continue
+              for path in sorted(root.rglob('*')):
+                  if copied >= 80:
+                      break
+                  if not path.is_file() or path.is_symlink() or path.suffix.lower() not in ('.log', '.txt'):
+                      continue
+                  if not path.resolve().is_relative_to(root.resolve()) or path.stat().st_size > 32 * 1024**2:
+                      continue
+                  text = path.read_text(encoding='utf-8', errors='replace')
+                  if '\0' in text:
+                      continue
+                  text = re.sub(r'-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?(?:-----END [^-\r\n]*PRIVATE KEY-----|\Z)', '[PRIVATE KEY REDACTED]', text, flags=re.S)
+                  for secret in sorted(replacements, key=len, reverse=True):
+                      text = text.replace(secret, '[SECRET REDACTED]')
+                  copied += 1
+                  (destination / f'log-{copied:03d}.txt').write_text(text[-1024**2:], encoding='utf-8')
+          (destination / 'collection.txt').write_text(f'Redacted text logs: {copied}. No source trees, seed images, or signing-key files collected.\n', encoding='utf-8')
+          PY
+
+      - name: Upload redacted failure logs
+        if: ${{ failure() && steps.failure_logs.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: UniXNU-V0.1.0-failure-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ github.workspace }}/ci-failure-logs/
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+          include-hidden-files: false

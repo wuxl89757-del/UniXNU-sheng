@@ -1,0 +1,312 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index f35f6a7b4807780734a3d1ca1972067c58a47c8c..7a304768ab247cdedd8f025d7dfce546d573ad24 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -1898,7 +1898,7 @@ static uint32_t be32w (const uint8_t *at)
+ 
+ // ---- Persistent Data store window (data-persist) ----------------------------------------------------------
+ // The only part of this driver that ever writes. The consumer (NativeRamBlock's overlay) asks for a window of the given
+-// size at the END of the userdata partition. Mode 1 (boot argument data-persist=1) only reads: it proves the window and
++// size at the END of the macos partition. Mode 1 (boot argument data-persist=1) only reads: it proves the window and
+ // lets the consumer inspect its header. Mode 2 additionally opens the write window. A window is refused unless it lies inside
+ // the partition, clear of the flashed root image plus a 4 MiB guard, and is at most a quarter of the partition.
+ namespace {
+@@ -1909,13 +1909,13 @@ struct StoreGeometry {
+ };
+ StoreGeometry gStoreGeometry;
+ uint64_t gStoreRegionFirst, gStoreRegionBlocks;
+-// The diagnostic log (log=1): always the last 32 MiB of userdata, so the Data store's place does not depend on logging.
++// The diagnostic log (log=1): always the last 32 MiB of macos, so the Data store's place does not depend on logging.
+ constexpr uint64_t kLogReserveBlocks = 8192;
+ // The log's export region: the 256 MiB just below the log window (the render server's pipeline caches, kits/sheng BootLog.c). It is
+ // part of the log's write window, so the store ends below both.
+ constexpr uint64_t kExportBlocks = 65536;
+ uint64_t gLogRegionFirst, gLogRegionBlocks;
+-// The reserve at the end of userdata that the Data store stays clear of: the log and its export region sit inside it (log=1), the rest
++// The reserve at the end of macos that the Data store stays clear of: the log and its export region sit inside it (log=1), the rest
+ // is unused. log-reserve=<MiB>, default 1024; 0 gives all the room to Data and is only accepted with the log off. The store's place
+ // depends on it, so an image keeps one value for its whole life (a different value moves the store: the old one is read as blank).
+ constexpr uint32_t kDefaultReserveMiB = 1024;
+@@ -2313,7 +2313,7 @@ extern "C" int native_ufs_extra_fault (uint32_t *out)
+ }
+ 
+ // ---- Diagnostic log window (log=1) --------------------------------------------------------------------------
+-// The board's log writer (kits/sheng BootLog.c) gets the last kLogReserveBlocks of userdata and the kExportBlocks below them, refused
++// The board's log writer (kits/sheng BootLog.c) gets the last kLogReserveBlocks of macos and the kExportBlocks below them, refused
+ // unless the partition holds them clear of the flashed root image plus a 4 MiB guard. Off without the boot argument.
+ static unsigned logMode (void)
+ {
+@@ -2519,7 +2519,7 @@ public:
+   char *getVendorString () override { return const_cast<char *> ("Native"); }
+   char *getProductString () override { return label; }
+   char *getRevisionString () override { return const_cast<char *> ("1.0"); }
+-  char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("UFS LUN 0 userdata window, read-only"); }
++  char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("UFS LUN 0 macos window, read-only"); }
+   IOReturn reportBlockSize (UInt64 *value) override { *value = 512; return kIOReturnSuccess; }
+   IOReturn reportEjectability (bool *value) override { *value = false; return kIOReturnSuccess; }
+   IOReturn reportMaxValidBlock (UInt64 *value) override { *value = bytes / 512 - 1; return kIOReturnSuccess; }
+@@ -3422,7 +3422,7 @@ bool NativeUfs::start (IOService *provider)
+     adoptAndRead (probe);
+   }
+   if (probe == 10) {
+-    // Read-only check before anything is flashed: LUN 0 GPT -> "userdata" -> its first block.
++    // Read-only check before anything is flashed: LUN 0 GPT -> "macos" -> its first block.
+     const char *why = "";
+     if (!hostBringUp (&why)) {
+       panic ("NATIVE_UFS root check: bring-up failed: %s", why);
+@@ -3432,7 +3432,7 @@ bool NativeUfs::start (IOService *provider)
+       panic ("NATIVE_UFS root check: %s", why);
+     }
+     panic ("NATIVE_UFS root check\n"
+-           "userdata first=%llx last=%llx\n"
++           "macos first=%llx last=%llx\n"
+            "block0 magic %08x %08x ext4magic=%04x ext4blocks=%u\n"
+            "manifest status=%u windows=%u",
+            layout->userdataFirst, layout->userdataLast, layout->magic0, layout->magic1,
+@@ -3460,7 +3460,7 @@ bool NativeUfs::start (IOService *provider)
+       }
+     }
+     panic ("NATIVE_UFS root windows\n"
+-           "userdata first=%llx last=%llx manifest status=%u windows=%u\n"
++           "macos first=%llx last=%llx manifest status=%u windows=%u\n"
+            "w0 %s off=%llx size=%llx gpt=%08x %08x read=%u\n"
+            "w1 %s off=%llx size=%llx gpt=%08x %08x read=%u\n"
+            "w0 sha %08x %08x %08x %08x\n"
+@@ -3532,7 +3532,7 @@ bool NativeUfs::startRoot (IOService *provider)
+   native_ufs_root_step = 3;
+   if (layout->manifestStatus != 0) {
+     rootDiagnosticFailure ("root manifest rejected");
+-    IOLog ("NativeUfs: no valid root manifest in userdata (status %u, magic %08x %08x)\n",
++    IOLog ("NativeUfs: no valid root manifest in macos (status %u, magic %08x %08x)\n",
+            layout->manifestStatus, layout->magic0, layout->magic1);
+     IOFree (layout, sizeof (RootLayout));
+     return false;
+diff --git a/README.md b/README.md
+index e491462bb25a952028debf1e75e60694b42d2a8f..ea33c5f33bb9a0f27e6835e18e338df5e523d5f4 100644
+--- a/README.md
++++ b/README.md
+@@ -2,6 +2,8 @@
+ 
+ Qualcomm SM8550 UFS transport and persistent APFS/root storage driver for UniXNU.
+ 
++This internal V0.1.0 adaptation selects only the exact GPT partition name `macos` on LUN 0. It never falls back to Android `userdata`. The `NativeUfs` runtime identifiers, exported APIs and SHNGROOT window names remain unchanged.
++
+ - Supports 16 KiB CPU + 4 KiB SMMU hybrid operation, Stage-1 WB-IS coherent DMA, Auto-Hibern8, pipelined multi-slot `readv`, runtime-only UFS WriteBooster flag enablement, non-quarantining QSEE RPMB pass-through (`native_ufs_rpmb_transfer`), 96 MiB coherent WCN7850 Wi-Fi DMA, and 16x64 MiB DPU SMMU slots with per-range `TLBIVA`.
+ 
+ Build and interface details: [documentation](https://unixnu.com/drivers/sheng-ufs). Component sources and dependencies: [catalog](https://unixnu.com/reference/components).
+diff --git a/RootCommands.h b/RootCommands.h
+index a415899a37a4246fbe8a4d3b8ecbc5e9f102e29b..ef5c1caa9c3d08785dc57cbbecf2919548fc1042 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -647,7 +647,7 @@ static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, unsigned coun
+ 
+ // ---- Persistent store and log windows ------------------------------------------------------------------------------
+ // The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
+-// each opened once by its integration after it has proved that the window lies inside the userdata partition and clear of the
++// each opened once by its integration after it has proved that the window lies inside the macos partition and clear of the
+ // root image; every write is checked against them again here, so nothing outside them can be written even if a caller is wrong.
+ static bool gStoreOpen = false, gLogOpen = false;
+ static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0;
+diff --git a/RootDiagnostics.h b/RootDiagnostics.h
+index f8188dc225812b2a0c5a5e2f306344ab91b93144..e5c5ec5c2cbbcc9a94d0d86f33f828304369e414 100644
+--- a/RootDiagnostics.h
++++ b/RootDiagnostics.h
+@@ -33,7 +33,7 @@ static inline int formatUfsRootDiagnostics(char *buffer, size_t capacity,
+     "QUEUE rsr=%x ahit=%x polls=%u dbSeen=%x isSeen=%x isBefore=%x contiguous=%llx\n"
+     "FAULT global=%x->%x syn=%x cb=%x->%x syn=%x far=%llx id2=%x cba2r=%x\n"
+     "UIC pa=%08x dl=%08x net=%08x tr=%08x dme=%08x\n"
+-    "GPT/read lba=%llx userdata=%llx..%llx magic=%08x %08x manifest=%u\n"
++    "GPT/read lba=%llx macos=%llx..%llx magic=%08x %08x manifest=%u\n"
+     "WINDOWS found=%u prepared=%u published=%u bytes=%llx policies=%llu verify=%08x\n"
+     "IO reads=%llu failures=%llu pubPhase=%u window=%u\n",
+     title, reason, d.stage, d.result, d.cap, d.version, d.hcs, d.hce, d.doorbell, d.interrupt,
+diff --git a/RootLayout.h b/RootLayout.h
+index 82851d629597231f6f6bedfe76f8be6c8b97c104..e24e01030dd8de0fb072c1ed7b96bd3a1241e624 100644
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -4,13 +4,13 @@
+ // ---- LUN 0 GPT and the root-image manifest -------------------------------------------------
+ struct RootWindow {
+   char name[32];
+-  uint64_t offset;   // bytes from the start of the userdata partition
++  uint64_t offset;   // bytes from the start of the macos partition
+   uint64_t size;     // bytes
+   uint8_t sha256[32];
+ };
+ 
+ struct RootLayout {
+-  uint64_t userdataFirst, userdataLast;   // 4096-byte LBAs on LUN 0
++  uint64_t userdataFirst, userdataLast;   // legacy field names: macos partition's 4096-byte LBAs on LUN 0
+   uint64_t imageBytes;                    // size of the flashed root image from the manifest (0 when none)
+   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
+   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
+@@ -56,7 +56,7 @@ static bool rootEntryUsed (const uint8_t *entry)
+   return used != 0;
+ }
+ 
+-// Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
++// Find only the partition named "macos" in LUN 0's primary GPT (4096-byte sectors), then read the
+ // manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
+ static bool findRootLayout (RootLayout *layout, const char **why)
+ {
+@@ -105,7 +105,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     *why = "GPT entries CRC";
+     return false;
+   }
+-  static const char wanted[] = "userdata";
++  static const char wanted[] = "macos";
+   bool found = false;
+   for (uint32_t index = 0; index < count; index++) {
+     const uint8_t *entry = gScratch + index * 128;
+@@ -131,7 +131,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     }
+     if (match) {
+       if (found) {
+-        *why = "duplicate userdata partition";
++        *why = "duplicate macos partition";
+         return false;
+       }
+       layout->userdataFirst = le64 (entry + 32);
+@@ -140,7 +140,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     }
+   }
+   if (!found || layout->userdataLast < layout->userdataFirst) {
+-    *why = "no userdata partition";
++    *why = "no macos partition";
+     return false;
+   }
+   gRootDiagnostic.first = layout->userdataFirst;
+@@ -148,7 +148,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+   gRootDiagnostic.stage = "root manifest";
+   // First block of the partition: manifest if the root image was flashed, ext4 otherwise.
+   if (hostRead4k (0, layout->userdataFirst, 1, gScratch) != kIOReturnSuccess) {
+-    *why = "userdata first block read";
++    *why = "macos first block read";
+     return false;
+   }
+   layout->magic0 = le32 (gScratch);
+diff --git a/tests/RootDiagnostics.cpp b/tests/RootDiagnostics.cpp
+index 126624acf87ab28e329fffe0eb08b8e2d97a6c42..224a0b78c3ac4a69583760a5ca1ddedc7ea87791 100644
+--- a/tests/RootDiagnostics.cpp
++++ b/tests/RootDiagnostics.cpp
+@@ -39,6 +39,7 @@ int main(int argc, char **)
+   assert(strstr(full, "dme=80000001"));
+   assert(strstr(full, "reject=6 residual=4096 sense=062900"));
+   assert(strstr(full, "pubPhase=5 window=1"));
++  assert(strstr(full, "macos=0..0") && !strstr(full, "userdata="));
+   char passive[2500];
+   formatUfsRootDiagnostics(passive,sizeof(passive),d,"cached values; not a new HW fault sample","UFS CACHED SNAPSHOT");
+   assert(strstr(passive,"UFS CACHED SNAPSHOT:") == passive && !strstr(passive,"UFS ROOT FAILURE"));
+diff --git a/tests/RootLayout.cpp b/tests/RootLayout.cpp
+index 37fc89df9abcb452d0b78636a8055ef9de0a29ed..0809df51561d5ef5e777ac689457b5529cc9a4c8 100644
+--- a/tests/RootLayout.cpp
++++ b/tests/RootLayout.cpp
+@@ -13,20 +13,26 @@ constexpr IOReturn kIOReturnSuccess=0;
+ constexpr unsigned kDataMax=131072;
+ static UfsRootDiagnostics gRootDiagnostic;
+ static uint8_t header[4096],entries[16384],manifest[4096];
+-static uint64_t userdata=8;
+-static unsigned reads;
++static uint64_t macos=8,android=0;
++static unsigned reads,androidReads;
+ static bool failRead;
+ static IOReturn hostRead4k(uint8_t,uint64_t lba,uint32_t blocks,void *out) {
+   ++reads; if(failRead) return 1;
+   if(lba==1 && blocks==1) memcpy(out,header,4096);
+   else if(lba==2 && blocks<=4) memcpy(out,entries,blocks*4096);
+-  else if(lba==userdata && blocks==1) memcpy(out,manifest,4096);
++  else if(lba==macos && blocks==1) memcpy(out,manifest,4096);
++  else if(android && lba==android && blocks==1) { ++androidReads; memset(out,0xff,4096); }
+   else { assert(false); }
+   return 0;
+ }
+ #include "../RootLayout.h"
+ static void put32(uint8_t *p,uint32_t v) { for(unsigned i=0;i<4;++i)p[i]=uint8_t(v>>(i*8)); }
+ static void put64(uint8_t *p,uint64_t v) { for(unsigned i=0;i<8;++i)p[i]=uint8_t(v>>(i*8)); }
++static void partition(unsigned slot,const char *name,uint64_t first,uint64_t last) {
++  uint8_t *entry=entries+slot*128;memset(entry,0,128);
++  entry[0]=1;entry[16]=uint8_t(slot+2);put64(entry+32,first);put64(entry+40,last);
++  for(unsigned i=0;name[i];++i)entry[56+2*i]=uint8_t(name[i]);
++}
+ static void checksums() {
+   SHA256(manifest,4064,manifest+4064);
+   put32(header+88,rootCrc32(entries,32*128));
+@@ -34,12 +40,11 @@ static void checksums() {
+ }
+ static void fixture() {
+   memset(header,0,sizeof(header)); memset(entries,0,sizeof(entries)); memset(manifest,0,sizeof(manifest));
+-  reads=0; failRead=false; userdata=8;
++  reads=androidReads=0; failRead=false; macos=8;android=0;
+   memcpy(header,"EFI PART",8); put32(header+8,0x10000);put32(header+12,92);
+   put64(header+24,1);put64(header+32,511);put64(header+40,6);put64(header+48,506);
+   put64(header+72,2);put32(header+80,32);put32(header+84,128);
+-  entries[0]=1; entries[16]=2;put64(entries+32,8);put64(entries+40,506);
+-  for(unsigned i=0;i<8;++i)entries[56+2*i]="userdata"[i];
++  partition(0,"macos",8,506);
+   memcpy(manifest,"SHNGROOT",8);put32(manifest+8,1);put32(manifest+12,2);put64(manifest+16,65536);
+   for(unsigned i=0;i<2;++i) {
+     uint8_t *e=manifest+24+i*128;strcpy(reinterpret_cast<char *>(e),i?"SystemOS":"OS");
+@@ -55,7 +60,23 @@ static void expect(const std::function<void()> &change,bool gpt,uint32_t status,
+ }
+ int main(int argc,char **argv) {
+   assert(rootCrc32(reinterpret_cast<const uint8_t *>("123456789"),9)==0xcbf43926);
++  // Both GPT orders must select macos and must never read Android userdata.
++  for(unsigned androidSlot=0;androidSlot<2;++androidSlot) {
++    fixture();macos=128;android=8;
++    partition(androidSlot,"userdata",8,127);partition(1-androidSlot,"macos",128,506);checksums();
++    RootLayout layout;const char *why=nullptr;
++    assert(findRootLayout(&layout,&why));
++    assert(layout.userdataFirst==macos && layout.userdataLast==506);
++    assert(layout.manifestStatus==0 && reads==3 && androidReads==0);
++  }
++  {
++    fixture();partition(0,"userdata",8,506);checksums();
++    RootLayout layout;const char *why=nullptr;
++    assert(!findRootLayout(&layout,&why));
++    assert(why && !strcmp(why,"no macos partition") && reads==2 && androidReads==0);
++  }
+   expect([]{},true,0);
++  expect([]{partition(0,"macos-backup",8,506);},false,0); // exact GPT name, no prefix match
+   expect([]{header[16]^=1;},false,0,false);
+   expect([]{entries[16]^=1;},false,0,false);
+   expect([]{put32(header+12,4097);},false,0);
+@@ -68,8 +89,8 @@ int main(int argc,char **argv) {
+   expect([]{put64(entries+32,1);},false,0);
+   expect([]{put64(entries+40,UINT64_MAX);},false,0);
+   expect([]{entries[0]=0;},false,0);
+-  expect([]{memcpy(entries+128,entries,128);},false,0);
+-  expect([]{memcpy(entries+128,entries,128);put64(entries+40,100);put64(entries+128+32,101);},false,0);
++  expect([]{memcpy(entries+128,entries,128);},false,0); // overlapping macos entries
++  expect([]{memcpy(entries+128,entries,128);put64(entries+40,100);put64(entries+128+32,101);},false,0); // duplicate macos, no overlap
+   expect([]{failRead=true;},false,0);
+   expect([]{manifest[0]^=1;},true,1);
+   expect([]{put32(manifest+12,5);},true,2);
+@@ -112,7 +133,7 @@ int main(int argc,char **argv) {
+   }
+   if(argc==2) {
+     fixture();std::ifstream f(argv[1],std::ios::binary);f.read(reinterpret_cast<char *>(manifest),4096);assert(f.gcount()==4096);
+-    userdata=0x2f3840;put64(entries+32,userdata);put64(entries+40,0x3d0abfa);
++    macos=0x2f3840;put64(entries+32,macos);put64(entries+40,0x3d0abfa);
+     put64(header+32,0x3d0abff);put64(header+48,0x3d0abfa);
+     // Only the synthetic GPT is rechecksummed. Preserve the actual on-host manifest hash.
+     put32(header+88,rootCrc32(entries,4096));put32(header+16,rootCrc32(header,92,true));
+@@ -121,5 +142,5 @@ int main(int argc,char **argv) {
+     printf("PASS: existing root image's 4096-byte manifest, OS=%llu SystemOS=%llu; synthetic GPT uses recorded geometry, no full-image rehash\n",
+            (unsigned long long)layout.window[0].size,(unsigned long long)layout.window[1].size);
+   }
+-  puts("PASS: GPT CRC/geometry/partition faults, manifest hashes/names/attributes/overlap/overflow, version 2 objects, 2048 bounded mutations");
++  puts("PASS: macos-only GPT selection without Android userdata reads, GPT CRC/geometry/partition faults, manifest hashes/names/attributes/overlap/overflow, version 2 objects, 2048 bounded mutations");
+ }
+diff --git a/tests/root_path_fixture.py b/tests/root_path_fixture.py
+index a7038a0e840261cc78d51bba163499cd4c600a63..0a20b756ed84d360c1913c5729e392ff3e363b47 100644
+--- a/tests/root_path_fixture.py
++++ b/tests/root_path_fixture.py
+@@ -58,7 +58,7 @@ def prepare(out, verified_root):
+     disk[8*4096:9*4096]=header
+     entries=bytearray(4096);entries[:16]=uuid.UUID('dd59ac14-13f5-4d77-801d-2e20bf564099').bytes_le
+     entries[16:32]=uuid.UUID('d6ad4e45-9ddb-4cce-9827-4c3fd6b9da5a').bytes_le
+-    struct.pack_into('<QQ',entries,32,8,506);entries[56:74]='userdata\0'.encode('utf-16-le')
++    struct.pack_into('<QQ',entries,32,8,506);entries[56:68]='macos\0'.encode('utf-16-le')
+     gpt=bytearray(4096);gpt[:8]=b'EFI PART';struct.pack_into('<IIIIQQQQ',gpt,8,0x10000,92,0,0,1,511,6,506)
+     gpt[56:72]=uuid.UUID('f8a8d015-0f98-4800-9c74-b023ca44099f').bytes_le
+     struct.pack_into('<QIII',gpt,72,2,32,128,zlib.crc32(entries));struct.pack_into('<I',gpt,16,zlib.crc32(gpt[:92]))
